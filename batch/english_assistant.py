@@ -77,6 +77,8 @@ WORD_PROMPT_TEMPLATE = (
     '"de-（離れて）＋ cide＝切る（ラテン語 caedere）"）。語根の意味と由来は【辞書の記載】のEtymologyに'
     "書かれていることだけを根拠にする（re-, -ful, -ty のような一般的な接頭辞・接尾辞は一般知識で分解してよい）。"
     "Etymologyが複数あるときは、meaningで示した意味に対応するもの（なければ最初のもの）を使う。"
+    "ギリシャ文字・キリル文字などラテン文字以外の語形は使わず、辞書のかっこ内のローマ字表記を書く"
+    "（例: σύνδικος → súndikos）。"
     "辞書に語源の記載がなければ空文字 \"\" にする。推測で書かない\n"
     '  "cognates": 同じ語根を持つ別の現代英単語のリスト（最大4つ）。辞書の記載に出てくるものを優先。'
     "言語名や英語以外の語形は入れない。なければ空リスト\n"
@@ -122,6 +124,27 @@ VOWEL_GUIDE = [
     ("ɚ", "弱い「ア」に舌を巻いた r の響きを付ける（teacher の er）"),
 ]
 
+# Ollamaの structured outputs 用スキーマ。format="json" だけだと gemma が中身のない {} を
+# 高頻度で返す（contagion で 8回中6回）ため、必須キーを指定して空の返事を出せなくする
+WORD_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "meaning": {"type": "string"},
+        "etymology": {"type": "string"},
+        "cognates": {"type": "array", "items": {"type": "string"}},
+        "family": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"word": {"type": "string"}, "pos": {"type": "string"}},
+            "required": ["word", "pos"],
+        }},
+        "ipa": {"type": "string"},
+    },
+    "required": ["meaning", "etymology", "cognates", "family", "ipa"],
+}
+
+# 語源に紛れ込んだギリシャ文字・キリル文字等（日本語・ラテン文字の発音記号類は除く）
+NON_LATIN_SCRIPT = re.compile(r"[\u0370-\u03FF\u1F00-\u1FFF\u0400-\u04FF\u0590-\u06FF]")
+
 CARD_PROMPT_TEMPLATE = (
     "You are creating an Anki card for the English word \"{word}\" "
     "in the exact style of the textbook \"4000 Essential English Words\".\n"
@@ -156,10 +179,11 @@ def slack_api(token: str, method: str, **params) -> dict:
     return res
 
 
-def ollama_generate(prompt: str, json_format: bool = False, temperature: float | None = None) -> str:
+def ollama_generate(prompt: str, json_format: bool | dict = False, temperature: float | None = None) -> str:
+    """json_format: True なら任意のJSON、dict ならそのJSONスキーマに沿った出力を強制する"""
     payload = {"model": OLLAMA_MODEL, "prompt": prompt, "stream": False}
     if json_format:
-        payload["format"] = "json"
+        payload["format"] = json_format if isinstance(json_format, dict) else "json"
     if temperature is not None:
         payload["options"] = {"temperature": temperature}
     resp = httpx.post(f"{OLLAMA_URL}/api/generate", json=payload, timeout=300)
@@ -287,16 +311,19 @@ def build_word_explanation(word: str) -> str:
     section = wiktionary_english_section(word)
     reference = section[:WIKTIONARY_MAX_CHARS] if section else "（辞書にこの見出しはありません）"
     data = {}
-    for _ in range(2):  # 小さいモデルはたまにキーの欠けたJSONを返すので1回だけやり直す
+    for _ in range(3):  # 意味が空・語源に非ラテン文字が残ったときはやり直す
         try:
             data = json.loads(ollama_generate(WORD_PROMPT_TEMPLATE.format(word=word, reference=reference),
-                                          json_format=True, temperature=0.2))  # 低めにして出力のぶれを抑える
+                                          json_format=WORD_SCHEMA, temperature=0.2))  # 低めにして出力のぶれを抑える
         except (json.JSONDecodeError, httpx.HTTPError):
             data = {}
-        if isinstance(data, dict) and data.get("meaning"):
+        if isinstance(data, dict) and data.get("meaning") \
+                and not NON_LATIN_SCRIPT.search(str(data.get("etymology") or "")):
             break
     if not isinstance(data, dict):
         data = {}
+    if NON_LATIN_SCRIPT.search(str(data.get("etymology") or "")):
+        data["etymology"] = ""  # やり直しても読めない文字が残るなら出さない（「見つからなかった」扱い）
 
     ipa = (ipa_from_wiktionary(section) if section else None) or str(data.get("ipa") or "").strip("/ ")
     lines = [f"*{word}*" + (f"  /{ipa}/" if ipa else "")]
