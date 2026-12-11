@@ -311,17 +311,23 @@ def build_word_explanation(word: str) -> str:
     section = wiktionary_english_section(word)
     reference = section[:WIKTIONARY_MAX_CHARS] if section else "（辞書にこの見出しはありません）"
     data = {}
+    last_error = "応答に意味(meaning)が入っていない"
     for _ in range(3):  # 意味が空・語源に非ラテン文字が残ったときはやり直す
         try:
             data = json.loads(ollama_generate(WORD_PROMPT_TEMPLATE.format(word=word, reference=reference),
                                           json_format=WORD_SCHEMA, temperature=0.2))  # 低めにして出力のぶれを抑える
-        except (json.JSONDecodeError, httpx.HTTPError):
+        except (json.JSONDecodeError, httpx.HTTPError) as e:
             data = {}
+            last_error = str(e)
         if isinstance(data, dict) and data.get("meaning") \
                 and not NON_LATIN_SCRIPT.search(str(data.get("etymology") or "")):
             break
     if not isinstance(data, dict):
         data = {}
+    if not data.get("meaning"):
+        # 意味のない解説を投稿して黙るより、失敗として #エラー に知らせる（12/11: Ollama更新でモデルが
+        # 読めなくなり、発音だけの返信が出続けた）。返信済み位置は進めないので、復旧後に自動で返信し直す
+        raise RuntimeError(f"「{word}」の解説をAIで作れませんでした（Ollama/{OLLAMA_MODEL}）: {last_error[:200]}")
     if NON_LATIN_SCRIPT.search(str(data.get("etymology") or "")):
         data["etymology"] = ""  # やり直しても読めない文字が残るなら出さない（「見つからなかった」扱い）
 
@@ -366,6 +372,8 @@ def build_reply(text: str, anki_up: bool) -> str:
         reply = build_word_explanation(word)
     else:
         reply = ollama_generate(SENTENCE_PROMPT_TEMPLATE.format(text=text)).strip()
+        if not reply:
+            raise RuntimeError(f"文章の解説が空でした（Ollama/{OLLAMA_MODEL}）: {text[:40]!r}")
     # モデルはMarkdownの **太字** で返しがちだが、Slackの太字は *一重* なので変換する
     reply = re.sub(r"\*\*(.+?)\*\*", r"*\1*", reply)
     if word and anki_up:
