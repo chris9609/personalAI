@@ -51,6 +51,7 @@ ANKI_CONNECT_URL = "http://127.0.0.1:8765"
 ANKI_MODEL_NAME = "4000 EEW"  # 4000 Essential の実物と同じノートタイプ
 TARGET_DECK = "外国語::英語::単語::Wild Words"
 ESSENTIAL_DECK = "外国語::英語::単語::4000 Essential English Words"
+SVL_DECK = "SVL12000"  # 配下に Lv02〜Lv12::xx のレベル別デッキ（ノートタイプ「SVL EEW」、Word欄あり）
 
 EDGE_TTS_BIN = str(BASE_DIR / ".venv" / "bin" / "edge-tts")
 TTS_VOICE = "en-US-AriaNeural"
@@ -299,6 +300,16 @@ def wiktionary_english_words(words: list[str]) -> set[str]:
         return set(words)
 
 
+def svl_level_of(word: str) -> str | None:
+    """SVL12000 に収録されていればそのレベル（例: "Lv07"）を返す。なければ None"""
+    card_ids = anki_request("findCards", query=f'deck:"{SVL_DECK}" "Word:{word}"')
+    if not card_ids:
+        return None
+    deck = anki_request("cardsInfo", cards=card_ids[:1])[0]["deckName"]  # SVL12000::Lv07::03
+    m = re.search(r"::(Lv\d+)", deck)
+    return m.group(1) if m else SVL_DECK
+
+
 def is_in_deck(deck: str, word: str) -> bool:
     note_ids = anki_request("findNotes", query=f'deck:"{deck}" "Word:{word}"')
     return len(note_ids) > 0
@@ -378,12 +389,15 @@ def build_reply(text: str, anki_up: bool) -> str:
     reply = re.sub(r"\*\*(.+?)\*\*", r"*\1*", reply)
     if word and anki_up:
         try:
+            svl_level = svl_level_of(word)
             if is_in_deck(ESSENTIAL_DECK, word):
                 reply += "\n\n✅ この単語は *4000 Essential English Words* に収録済みだよ"
+            elif svl_level:
+                reply += f"\n\n✅ この単語は *SVL12000* の *{svl_level}* に収録済みだよ"
             elif is_in_deck(TARGET_DECK, word):
                 reply += "\n\n🃏 この単語は *Wild Words* にカード化済みだよ"
             else:
-                reply += "\n\n🆕 *4000 Essential未収録* — 単語の投稿（スレッドの大元のメッセージ）に 📌 を付けると *Wild Words* デッキにカード化するよ"
+                reply += "\n\n🆕 *4000 Essential・SVL どちらにも未収録* — 単語の投稿（スレッドの大元のメッセージ）に 📌 を付けると *Wild Words* デッキにカード化するよ"
         except RuntimeError:
             pass  # 判定はおまけなので、失敗しても返信自体は届ける
     return reply
